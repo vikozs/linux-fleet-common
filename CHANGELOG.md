@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-30
+
+### Fixed
+
+- Nested settings are copied for every host. Before, an override in a group or a
+  host could change the same setting for other hosts in the inventory.
+
+### Changed
+
+- Type hints use the built-in generics, and the code passes `ruff check`.
+
 ## [1.0.0] - 2026-07-30
 
 First release. Extracted from linux-audit so that linux-audit, linux-harden and linux-motd

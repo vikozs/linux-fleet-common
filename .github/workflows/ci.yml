@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # newer images no longer offer Python 3.9
     strategy:
       fail-fast: false
       matrix:
@@ -69,4 +69,5 @@ jobs:
           pip install ./common
           cd consumer
           pip install -e ".[dev]" || pip install -r requirements.txt || true
+          pip install pytest
           pytest -q
