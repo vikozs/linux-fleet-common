@@ -27,7 +27,7 @@ Thumbs.db
 # Fleet data. These contain hostnames and usernames and must never be committed.
 # Note: .gitignore is not retroactive. If one of these was already committed,
 # `git rm --cached <file>` is required as well.
-inventory.yaml
+inventory*.yaml
 inventory*.yml
 hosts.txt
 *.local.yaml

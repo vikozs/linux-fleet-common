@@ -1,7 +1,7 @@
 """Fleet inventory loading and host/group/default resolution.
 
-Shared by linux-audit, linux-harden and linux-motd. Behaviour here is contractual:
-a change to resolution order or to the shape of ResolvedHost affects three tools.
+Behaviour here is contractual: a change to resolution order or to the shape of
+ResolvedHost affects every tool that loads its hosts through this package.
 
 Design rules:
   - The loader owns version, defaults, groups, hosts and vars.
@@ -14,6 +14,7 @@ Design rules:
 from __future__ import annotations
 
 import copy
+import ipaddress
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -56,7 +57,13 @@ VALID_AUTH = {"password", "key", "agent"}
 VALID_SUDO_PASSWORD = {"same", "prompt", "none"}
 VALID_SUDO_METHOD = {"sudo", "doas", "none"}
 
-_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9_.:\[\]-]+$")
+# These may be written as nothing (null): the tool then uses its own default.
+_OPTIONAL_KEYS = {"user", "identity_file"}
+
+# Neither may start with "-": ssh and sudo would read the value as an option.
+_HOSTNAME_RE = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
+_ACCOUNT_RE = re.compile(r"\w[\w.@\\+~-]*")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True)
@@ -65,7 +72,7 @@ class Provenance:
 
     key: str
     value: Any
-    source: str  # "host", "group:<name>", "defaults"
+    source: str  # "host", "group:<name>", "defaults"; a built-in default has no entry
 
 
 @dataclass
@@ -95,7 +102,13 @@ class ResolvedHost:
         return self.vars.get(key, default)
 
     def source_of(self, key: str) -> str | None:
-        """Which layer supplied the winning value for a key."""
+        """Which layer supplied the winning value for a key.
+
+        None means that no layer set it, so a connection key has its built-in
+        default. For values inside vars or a tool block give the full path:
+        "vars.owner_team", "motd.fields.swap". For a whole block the answer is
+        the last layer that added something to it.
+        """
         for entry in reversed(self.provenance):
             if entry.key == key:
                 return entry.source
@@ -141,7 +154,7 @@ class Inventory:
         selected = self.hosts
         if hosts or groups:
             wanted_hosts = set(hosts or ())
-            wanted_groups = set(groups or ())
+            wanted_groups = {str(name) for name in groups or ()}
 
             unknown = wanted_hosts - set(self.names())
             if unknown:
@@ -168,15 +181,48 @@ class Inventory:
         return Inventory(hosts=selected, groups=self.groups, path=self.path)
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a key written twice in one mapping.
+
+    YAML keeps the last value and says nothing, so two blocks for one group would
+    drop every host of the first. The check reads the document as written, so
+    overriding a key that came in through a merge (<<) is still allowed.
+    """
+
+    def compose_mapping_node(self, anchor: Any) -> Any:
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue
+            ident = (key.tag, key.value)
+            if ident in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key.value!r}", key.start_mark
+                )
+            seen.add(ident)
+        return node
+
+
 def load_inventory(path: str) -> Inventory:
     """Load and resolve an inventory file."""
     if not os.path.exists(path):
         raise InventoryError(f"inventory not found: {path}")
     try:
         with open(path, encoding="utf-8") as handle:
-            raw = yaml.safe_load(handle)
+            raw = yaml.load(handle, Loader=_StrictLoader)  # a SafeLoader
     except yaml.YAMLError as exc:
         raise InventoryError(f"{path}: invalid YAML: {exc}") from exc
+    except OSError as exc:
+        raise InventoryError(
+            f"{path}: cannot read inventory: {exc.strerror or exc}"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise InventoryError(
+            f"{path}: not UTF-8 text (byte {exc.start}): {exc.reason}"
+        ) from exc
+    except ValueError as exc:  # for example a date such as 2026-13-45
+        raise InventoryError(f"{path}: invalid value: {exc}") from exc
 
     if raw is None:
         raise InventoryError(f"{path}: inventory is empty")
@@ -193,7 +239,8 @@ def parse_inventory(raw: Mapping[str, Any], origin: str = "<memory>") -> Invento
     version = raw.get("version")
     if version is None:
         raise InventoryError(f"{origin}: missing 'version' key")
-    if version not in SUPPORTED_VERSIONS:
+    # True == 1 and 1.0 == 1 in Python, so compare the type as well.
+    if type(version) is not int or version not in SUPPORTED_VERSIONS:
         raise InventoryError(
             f"{origin}: unsupported inventory version {version!r}, "
             f"this loader understands {SUPPORTED_VERSIONS}"
@@ -202,20 +249,21 @@ def parse_inventory(raw: Mapping[str, Any], origin: str = "<memory>") -> Invento
     unknown_top = set(raw) - TOP_LEVEL_KEYS
     if unknown_top:
         raise InventoryError(
-            f"{origin}: unknown top-level key(s): {', '.join(sorted(unknown_top))}. "
+            f"{origin}: unknown top-level key(s): {', '.join(sorted(map(str, unknown_top)))}. "
             f"Known keys: {', '.join(sorted(TOP_LEVEL_KEYS))}"
         )
 
     defaults = raw.get("defaults") or {}
     if not isinstance(defaults, dict):
         raise InventoryError(f"{origin}: 'defaults' must be a mapping")
+    _check_block(defaults, "defaults", origin)
 
     groups_raw = raw.get("groups") or {}
     if not isinstance(groups_raw, dict):
         raise InventoryError(f"{origin}: 'groups' must be a mapping")
 
     membership: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
-    host_specs: dict[str, dict[str, Any]] = {}
+    host_specs: dict[str, list[Mapping[str, Any]]] = {}
     group_members: dict[str, list[str]] = {}
     order: list[str] = []
 
@@ -226,29 +274,39 @@ def parse_inventory(raw: Mapping[str, Any], origin: str = "<memory>") -> Invento
         group_block: Mapping[str, Any],
     ) -> None:
         if name not in host_specs:
-            host_specs[name] = dict(spec)
+            host_specs[name] = []
             membership[name] = []
             order.append(name)
-        else:
-            # Same host listed twice. Merge host-level spec, last wins.
-            host_specs[name].update(spec)
-        if group is not None:
+        # A host listed twice keeps both entries. They merge like any two layers,
+        # the later one wins.
+        host_specs[name].append(spec)
+        if group is not None and name not in group_members[group]:
             membership[name].append((group, group_block))
-            group_members.setdefault(group, []).append(name)
+            group_members[group].append(name)
 
     def ingest_host_entry(
         entry: Any, group: str | None, group_block: Mapping[str, Any]
     ) -> None:
+        where = "hosts" if group is None else f"group {group!r}"
         if isinstance(entry, str):
             name = entry.strip()
             spec: dict[str, Any] = {}
         elif isinstance(entry, dict):
             if "host" not in entry:
+                # Key names only: the values may be private.
+                found = ", ".join(sorted(map(str, entry))) or "nothing"
                 raise InventoryError(
-                    f"{origin}: host entry missing 'host' key: {entry!r}"
+                    f"{origin}: host entry missing 'host' key in {where}, "
+                    f"found: {found}"
                 )
             spec = dict(entry)
-            name = str(spec.pop("host")).strip()
+            name = spec.pop("host")
+            if not isinstance(name, str):
+                raise InventoryError(
+                    f"{origin}: 'host' in {where} must be text, "
+                    f"got {type(name).__name__}"
+                )
+            name = name.strip()
         else:
             raise InventoryError(
                 f"{origin}: host entry must be a string or mapping, "
@@ -257,26 +315,33 @@ def parse_inventory(raw: Mapping[str, Any], origin: str = "<memory>") -> Invento
 
         if not name:
             raise InventoryError(f"{origin}: empty host name")
-        if not _HOSTNAME_RE.match(name):
+        if not _valid_host_name(name):
             raise InventoryError(
                 f"{origin}: invalid host name {name!r}. "
-                "Expected a hostname, IPv4, or bracketed IPv6 address."
+                "Expected a hostname, IPv4, or bracketed IPv6 address. "
+                "A port goes under 'port'."
             )
+        _check_block(spec, f"host {name}", origin)
         register(name, spec, group, group_block)
 
-    for group_name, group_block in groups_raw.items():
+    for raw_name, group_block in groups_raw.items():
+        # An unquoted 2024 is a number in YAML, but -g 2024 is text.
+        if isinstance(raw_name, bool) or not isinstance(raw_name, (str, int)):
+            raise InventoryError(
+                f"{origin}: group name {str(raw_name)!r} must be text, put it in quotes"
+            )
+        group_name = str(raw_name)
+        if group_name in group_members:
+            raise InventoryError(f"{origin}: group {group_name!r} is defined twice")
         if not isinstance(group_block, dict):
             raise InventoryError(f"{origin}: group {group_name!r} must be a mapping")
-        entries = group_block.get("hosts") or []
-        if not isinstance(entries, list):
-            raise InventoryError(
-                f"{origin}: group {group_name!r} 'hosts' must be a list"
-            )
-        group_members.setdefault(group_name, [])
+        _check_block(group_block, f"group {group_name!r}", origin, may_list_hosts=True)
+        entries = _host_list(group_block, f"group {group_name!r} 'hosts'", origin)
+        group_members[group_name] = []
         for entry in entries:
             ingest_host_entry(entry, group_name, group_block)
 
-    for entry in raw.get("hosts") or []:
+    for entry in _host_list(raw, "'hosts'", origin):
         ingest_host_entry(entry, None, {})
 
     if not host_specs:
@@ -289,9 +354,51 @@ def parse_inventory(raw: Mapping[str, Any], origin: str = "<memory>") -> Invento
     return Inventory(hosts=resolved, groups=group_members, path=None)
 
 
+def _host_list(block: Mapping[str, Any], label: str, origin: str) -> list[Any]:
+    entries = block.get("hosts")
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        # A plain string would otherwise be read letter by letter.
+        raise InventoryError(f"{origin}: {label} must be a list")
+    return entries
+
+
+def _valid_host_name(name: str) -> bool:
+    if ":" in name or "[" in name or "]" in name:
+        bare = name[1:-1] if name.startswith("[") and name.endswith("]") else name
+        try:
+            return "%" not in bare and bool(ipaddress.IPv6Address(bare))
+        except ValueError:
+            return False
+    return _HOSTNAME_RE.fullmatch(name) is not None
+
+
+def _check_block(
+    block: Mapping[str, Any], where: str, origin: str, may_list_hosts: bool = False
+) -> None:
+    """Check the keys and value types of one layer, whether or not a host uses it."""
+    for key, value in block.items():
+        if key == "hosts" and may_list_hosts:
+            continue
+        if key == "vars" or key in TOOL_NAMESPACES:
+            if not isinstance(value, dict):
+                raise InventoryError(f"{origin}: {key!r} in {where} must be a mapping")
+        elif key in CONNECTION_KEYS:
+            _check_value(key, _coerce(key, value, origin, where), origin, where)
+        else:
+            hint = "Hosts are listed under 'hosts'. " if key in ("host", "hosts") else ""
+            raise InventoryError(
+                f"{origin}: unknown key {key!r} in {where}. {hint}"
+                f"Connection keys: {', '.join(sorted(CONNECTION_KEYS))}. "
+                f"Free-form values belong under 'vars'. "
+                f"Tool settings belong under one of: {', '.join(TOOL_NAMESPACES)}."
+            )
+
+
 def _resolve_host(
     name: str,
-    host_spec: Mapping[str, Any],
+    host_specs: Sequence[Mapping[str, Any]],
     memberships: Sequence[tuple[str, Mapping[str, Any]]],
     defaults: Mapping[str, Any],
     origin: str,
@@ -305,119 +412,114 @@ def _resolve_host(
     layers: list[tuple[str, Mapping[str, Any]]] = [("defaults", defaults)]
     for group_name, block in memberships:
         layers.append((f"group:{group_name}", block))
-    layers.append(("host", host_spec))
+    layers.extend(("host", spec) for spec in host_specs)
 
     merged_vars: dict[str, Any] = {}
     merged_ns: dict[str, dict[str, Any]] = {}
 
     for source, block in layers:
-        if not block:
-            continue
-        if not isinstance(block, dict):
-            raise InventoryError(
-                f"{origin}: {source} for host {name} must be a mapping"
-            )
-
+        # Every layer went through _check_block, so keys and types are known here.
         for key, value in block.items():
-            if key in ("hosts", "host"):
+            if key == "hosts":
                 continue
             if key == "vars":
-                if not isinstance(value, dict):
-                    raise InventoryError(
-                        f"{origin}: 'vars' in {source} for host {name} must be a mapping"
-                    )
-                merged_vars.update(value)
                 for var_key, var_value in value.items():
+                    merged_vars[var_key] = copy.deepcopy(var_value)
                     prov.append(Provenance(f"vars.{var_key}", var_value, source))
-                continue
-            if key in TOOL_NAMESPACES:
-                if not isinstance(value, dict):
-                    raise InventoryError(
-                        f"{origin}: '{key}' in {source} for host {name} must be a mapping"
-                    )
-                merged_ns.setdefault(key, {})
-                _deep_merge(merged_ns[key], value)
+            elif key in TOOL_NAMESPACES:
                 prov.append(Provenance(key, "<block>", source))
-                continue
-            if key in CONNECTION_KEYS:
-                coerced = _coerce(key, value, origin, name, source)
+                _deep_merge(merged_ns.setdefault(key, {}), value, key, source, prov)
+            else:
+                coerced = _coerce(key, value, origin, source)
                 setattr(host, key, coerced)
                 prov.append(Provenance(key, coerced, source))
-                continue
-
-            raise InventoryError(
-                f"{origin}: unknown key {key!r} in {source} for host {name}. "
-                f"Connection keys: {', '.join(sorted(CONNECTION_KEYS))}. "
-                f"Free-form values belong under 'vars'. "
-                f"Tool settings belong under one of: {', '.join(TOOL_NAMESPACES)}."
-            )
 
     host.vars = merged_vars
     host.namespaces = merged_ns
     host.provenance = prov
-    _validate(host, origin)
     return host
 
 
-def _deep_merge(target: dict[str, Any], incoming: Mapping[str, Any]) -> None:
-    """Merge nested mappings. Lists replace, they do not concatenate.
+def _deep_merge(
+    target: dict[str, Any],
+    incoming: Mapping[str, Any],
+    path: str,
+    source: str,
+    prov: list[Provenance],
+) -> None:
+    """Merge nested mappings and record where every value came from.
 
-    Replacing is deliberate: a group setting extra_mounts: ["/var"] and a host
-    setting extra_mounts: ["/data"] gives the host exactly ["/data"]. Concatenation
-    would make it impossible to narrow a list at host level.
+    Lists replace, they do not concatenate. That is deliberate: a group setting
+    extra_mounts: ["/var"] and a host setting extra_mounts: ["/data"] gives the
+    host exactly ["/data"]. Concatenation would make it impossible to narrow a
+    list at host level.
     """
     for key, value in incoming.items():
-        if isinstance(value, dict) and isinstance(target.get(key), dict):
-            _deep_merge(target[key], value)
-        else:
-            # Copy: the next layer merges into this value, and it still belongs to
-            # defaults or a group that other hosts share.
-            target[key] = copy.deepcopy(value)
+        here = f"{path}.{key}"
+        if isinstance(value, dict):
+            if not isinstance(target.get(key), dict):
+                target[key] = {}
+            prov.append(Provenance(here, "<block>", source))
+            _deep_merge(target[key], value, here, source, prov)
+            continue
+        if isinstance(target.get(key), dict):
+            # The whole mapping is gone, and so are the sources of its values.
+            prov[:] = [entry for entry in prov if not entry.key.startswith(here + ".")]
+        # Copy: the value still belongs to defaults or a group that other hosts share.
+        target[key] = copy.deepcopy(value)
+        prov.append(Provenance(here, value, source))
 
 
-def _coerce(key: str, value: Any, origin: str, host: str, source: str) -> Any:
+def _coerce(key: str, value: Any, origin: str, where: str) -> Any:
     expected = CONNECTION_KEYS[key]
     if expected is bool:
         if isinstance(value, bool):
             return value
         raise InventoryError(
-            f"{origin}: {key} for host {host} ({source}) must be true or false, "
-            f"got {value!r}"
+            f"{origin}: {key} in {where} must be true or false, got {value!r}"
         )
     if expected is int:
         # bool is a subclass of int; port: true must not become port 1.
         if isinstance(value, bool) or not isinstance(value, int):
             raise InventoryError(
-                f"{origin}: {key} for host {host} ({source}) must be an integer, "
-                f"got {value!r}"
+                f"{origin}: {key} in {where} must be an integer, got {value!r}"
             )
         return value
-    if value is None:
+    if value is None and key in _OPTIONAL_KEYS:
         return None
-    return str(value)
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)  # user: 1001
+    # The type only: under sudo_password this could be a real password.
+    raise InventoryError(
+        f"{origin}: {key} in {where} must be text, got {type(value).__name__}"
+    )
 
 
-def _validate(host: ResolvedHost, origin: str) -> None:
-    if host.auth not in VALID_AUTH:
-        raise InventoryError(
-            f"{origin}: host {host.name}: auth must be one of "
-            f"{', '.join(sorted(VALID_AUTH))}, got {host.auth!r}"
+def _check_value(key: str, value: Any, origin: str, where: str) -> None:
+    if value is None:
+        return
+    problem = None
+    if key == "auth" and value not in VALID_AUTH:
+        problem = f"must be one of {', '.join(sorted(VALID_AUTH))}, got {value!r}"
+    elif key == "sudo_password" and value not in VALID_SUDO_PASSWORD:
+        # Never repeat the value: people type the password itself here.
+        problem = (
+            f"must be one of {', '.join(sorted(VALID_SUDO_PASSWORD))}. It says how the "
+            "password is obtained; the password itself does not belong in an inventory"
         )
-    if host.sudo_password not in VALID_SUDO_PASSWORD:
-        raise InventoryError(
-            f"{origin}: host {host.name}: sudo_password must be one of "
-            f"{', '.join(sorted(VALID_SUDO_PASSWORD))}, got {host.sudo_password!r}"
-        )
-    if host.sudo_method not in VALID_SUDO_METHOD:
-        raise InventoryError(
-            f"{origin}: host {host.name}: sudo_method must be one of "
-            f"{', '.join(sorted(VALID_SUDO_METHOD))}, got {host.sudo_method!r}"
-        )
-    if not 1 <= host.port <= 65535:
-        raise InventoryError(
-            f"{origin}: host {host.name}: port {host.port} out of range"
-        )
-    if host.connect_timeout < 1:
-        raise InventoryError(
-            f"{origin}: host {host.name}: connect_timeout must be positive"
-        )
+    elif key == "sudo_method" and value not in VALID_SUDO_METHOD:
+        problem = f"must be one of {', '.join(sorted(VALID_SUDO_METHOD))}, got {value!r}"
+    elif key in ("user", "become_user") and not _ACCOUNT_RE.fullmatch(value):
+        problem = f"is not a valid account name: {value!r}"
+    elif key == "identity_file" and (
+        not value or value.startswith("-") or _CONTROL_RE.search(value)
+    ):
+        problem = f"is not a valid path: {value!r}"
+    elif key == "port" and not 1 <= value <= 65535:
+        problem = f"{value} out of range"
+    elif key == "connect_timeout" and value < 1:
+        problem = "must be positive"
+    if problem:
+        raise InventoryError(f"{origin}: {where}: {key} {problem}")

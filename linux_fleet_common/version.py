@@ -1,7 +1,7 @@
 """Version and build stamp.
 
-The build stamp is embedded at release time by scripts/stamp.py. During
-development it falls back to reading git, and to "dev" when git is unavailable.
+A packager can embed a build stamp by replacing the placeholder below. Without
+one, a git checkout reports its own commit and any other copy reports "dev".
 Printing it at startup is how stale-install confusion gets caught early.
 """
 
@@ -10,9 +10,9 @@ from __future__ import annotations
 import os
 import subprocess
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
-# Replaced literally at release time. Do not reformat this line.
+# A build may replace this literally. Do not reformat this line.
 BUILD_STAMP = "@BUILD_STAMP@"
 
 
@@ -22,19 +22,28 @@ def build_stamp() -> str:
         return BUILD_STAMP
 
     here = os.path.dirname(os.path.abspath(__file__))
+    # git also looks in parent directories. A copy installed into a virtual
+    # environment inside another project must not report that project's commit.
+    root = _git(here, "rev-parse", "--show-toplevel")
+    if not root or os.path.realpath(root) != os.path.realpath(os.path.dirname(here)):
+        return "dev"
+    commit = _git(here, "describe", "--always", "--dirty", "--tags")
+    return f"dev+{commit}" if commit else "dev"
+
+
+def _git(directory: str, *args: str) -> str:
+    """Output of one git command, or "" when it fails or git is missing."""
     try:
         out = subprocess.run(
-            ["git", "-C", here, "describe", "--always", "--dirty", "--tags"],
+            ["git", "-C", directory, *args],
             capture_output=True,
             text=True,
             timeout=2,
             check=False,
         )
-        if out.returncode == 0 and out.stdout.strip():
-            return f"dev+{out.stdout.strip()}"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return "dev"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
 
 
 def version_string() -> str:

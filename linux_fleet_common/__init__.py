@@ -1,7 +1,7 @@
 """linux-fleet-common: shared inventory model for the linux-fleet tools.
 
-Consumed by linux-audit, linux-harden and linux-motd. The public surface is
-deliberately small, because three tools depend on it staying stable.
+The public surface is deliberately small, because other tools depend on it
+staying stable.
 """
 
 from .errors import ConfigError, FleetError, InventoryError
