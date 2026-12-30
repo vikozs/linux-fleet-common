@@ -18,6 +18,8 @@ jobs:
         python-version: ["3.9", "3.10", "3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -35,39 +37,33 @@ jobs:
         run: pytest
 
   downstream:
-    # The extraction is only safe if it is behaviour-neutral. Any diff in
-    # resolved inventory output in a consumer is a bug in this package.
-    runs-on: ubuntu-latest
+    # linux-motd resolves its hosts through this package. A change that breaks its
+    # suite must not be merged here.
+    runs-on: ubuntu-24.04
     needs: test
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        repo: [vikozs/linux-audit, vikozs/linux-harden]
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           path: common
 
       - uses: actions/checkout@v4
         with:
-          repository: ${{ matrix.repo }}
+          persist-credentials: false
+          repository: vikozs/linux-motd
           path: consumer
-        continue-on-error: true
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Run consumer suite against this build
+      - name: Install this build and linux-motd
         run: |
-          if [ ! -d consumer ]; then
-            echo "consumer repo not available, skipping"
-            exit 0
-          fi
           python -m pip install --upgrade pip
           pip install ./common
-          cd consumer
-          pip install -e ".[dev]" || pip install -r requirements.txt || true
-          pip install pytest
-          pytest -q
+          pip install -e "./consumer[dev]"
+          pip install --force-reinstall --no-deps ./common
+
+      - name: Run the linux-motd suite
+        working-directory: consumer
+        run: pytest -q
