@@ -295,3 +295,24 @@ def test_get_by_name():
     result = inv(hosts=["a", "b"])
     assert isinstance(result.get("b"), ResolvedHost)
     assert result.get("missing") is None
+
+
+# --------------------------------------------------------------------------
+# One host's settings never leak into another
+# --------------------------------------------------------------------------
+
+
+def test_group_override_does_not_change_defaults_for_other_hosts():
+    result = inv(
+        defaults={"motd": {"fields": {"swap": True}}},
+        groups={"g": {"hosts": ["a"], "motd": {"fields": {"swap": False}}}},
+        hosts=["b"],
+    )
+    assert result.get("a").namespaces["motd"]["fields"]["swap"] is False
+    assert result.get("b").namespaces["motd"]["fields"]["swap"] is True
+
+
+def test_resolved_hosts_do_not_share_nested_values():
+    result = inv(defaults={"motd": {"fields": {"swap": True}}}, hosts=["a", "b"])
+    result.get("a").namespaces["motd"]["fields"]["swap"] = False
+    assert result.get("b").namespaces["motd"]["fields"]["swap"] is True

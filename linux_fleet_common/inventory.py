@@ -13,10 +13,12 @@ Design rules:
 
 from __future__ import annotations
 
+import copy
 import os
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any
 
 from .errors import InventoryError
 
@@ -71,28 +73,28 @@ class ResolvedHost:
     """A fully resolved host. This is the object the tools consume."""
 
     name: str
-    user: Optional[str] = None
+    user: str | None = None
     port: int = 22
     auth: str = "key"
     sudo: bool = True
     sudo_password: str = "same"
     sudo_method: str = "sudo"
     become_user: str = "root"
-    identity_file: Optional[str] = None
+    identity_file: str | None = None
     connect_timeout: int = 30
-    groups: List[str] = field(default_factory=list)
-    vars: Dict[str, Any] = field(default_factory=dict)
-    namespaces: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    provenance: List[Provenance] = field(default_factory=list)
+    groups: list[str] = field(default_factory=list)
+    vars: dict[str, Any] = field(default_factory=dict)
+    namespaces: dict[str, dict[str, Any]] = field(default_factory=dict)
+    provenance: list[Provenance] = field(default_factory=list)
 
-    def tool(self, namespace: str) -> Dict[str, Any]:
+    def tool(self, namespace: str) -> dict[str, Any]:
         """Return the tool-specific block, e.g. host.tool('motd')."""
         return self.namespaces.get(namespace, {})
 
     def var(self, key: str, default: Any = None) -> Any:
         return self.vars.get(key, default)
 
-    def source_of(self, key: str) -> Optional[str]:
+    def source_of(self, key: str) -> str | None:
         """Which layer supplied the winning value for a key."""
         for entry in reversed(self.provenance):
             if entry.key == key:
@@ -105,9 +107,9 @@ class ResolvedHost:
 
 @dataclass
 class Inventory:
-    hosts: List[ResolvedHost]
-    groups: Dict[str, List[str]]
-    path: Optional[str] = None
+    hosts: list[ResolvedHost]
+    groups: dict[str, list[str]]
+    path: str | None = None
 
     def __len__(self) -> int:
         return len(self.hosts)
@@ -115,10 +117,10 @@ class Inventory:
     def __iter__(self):
         return iter(self.hosts)
 
-    def names(self) -> List[str]:
+    def names(self) -> list[str]:
         return [h.name for h in self.hosts]
 
-    def get(self, name: str) -> Optional[ResolvedHost]:
+    def get(self, name: str) -> ResolvedHost | None:
         for host in self.hosts:
             if host.name == name:
                 return host
@@ -126,10 +128,10 @@ class Inventory:
 
     def select(
         self,
-        hosts: Optional[Sequence[str]] = None,
-        groups: Optional[Sequence[str]] = None,
-        limit: Optional[int] = None,
-    ) -> "Inventory":
+        hosts: Sequence[str] | None = None,
+        groups: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> Inventory:
         """Filter by explicit host names and/or group names.
 
         Passing neither returns everything. Passing both is a union, not an
@@ -171,7 +173,7 @@ def load_inventory(path: str) -> Inventory:
     if not os.path.exists(path):
         raise InventoryError(f"inventory not found: {path}")
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             raw = yaml.safe_load(handle)
     except yaml.YAMLError as exc:
         raise InventoryError(f"{path}: invalid YAML: {exc}") from exc
@@ -212,15 +214,15 @@ def parse_inventory(raw: Mapping[str, Any], origin: str = "<memory>") -> Invento
     if not isinstance(groups_raw, dict):
         raise InventoryError(f"{origin}: 'groups' must be a mapping")
 
-    membership: Dict[str, List[Tuple[str, Mapping[str, Any]]]] = {}
-    host_specs: Dict[str, Dict[str, Any]] = {}
-    group_members: Dict[str, List[str]] = {}
-    order: List[str] = []
+    membership: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    host_specs: dict[str, dict[str, Any]] = {}
+    group_members: dict[str, list[str]] = {}
+    order: list[str] = []
 
     def register(
         name: str,
         spec: Mapping[str, Any],
-        group: Optional[str],
+        group: str | None,
         group_block: Mapping[str, Any],
     ) -> None:
         if name not in host_specs:
@@ -235,11 +237,11 @@ def parse_inventory(raw: Mapping[str, Any], origin: str = "<memory>") -> Invento
             group_members.setdefault(group, []).append(name)
 
     def ingest_host_entry(
-        entry: Any, group: Optional[str], group_block: Mapping[str, Any]
+        entry: Any, group: str | None, group_block: Mapping[str, Any]
     ) -> None:
         if isinstance(entry, str):
             name = entry.strip()
-            spec: Dict[str, Any] = {}
+            spec: dict[str, Any] = {}
         elif isinstance(entry, dict):
             if "host" not in entry:
                 raise InventoryError(
@@ -290,23 +292,23 @@ def parse_inventory(raw: Mapping[str, Any], origin: str = "<memory>") -> Invento
 def _resolve_host(
     name: str,
     host_spec: Mapping[str, Any],
-    memberships: Sequence[Tuple[str, Mapping[str, Any]]],
+    memberships: Sequence[tuple[str, Mapping[str, Any]]],
     defaults: Mapping[str, Any],
     origin: str,
 ) -> ResolvedHost:
     """Apply host > group > defaults, recording provenance for each key."""
     host = ResolvedHost(name=name, groups=[g for g, _ in memberships])
-    prov: List[Provenance] = []
+    prov: list[Provenance] = []
 
     # Weakest layer first, so the last write wins and the final provenance entry
     # for a key is the one that actually took effect.
-    layers: List[Tuple[str, Mapping[str, Any]]] = [("defaults", defaults)]
+    layers: list[tuple[str, Mapping[str, Any]]] = [("defaults", defaults)]
     for group_name, block in memberships:
         layers.append((f"group:{group_name}", block))
     layers.append(("host", host_spec))
 
-    merged_vars: Dict[str, Any] = {}
-    merged_ns: Dict[str, Dict[str, Any]] = {}
+    merged_vars: dict[str, Any] = {}
+    merged_ns: dict[str, dict[str, Any]] = {}
 
     for source, block in layers:
         if not block:
@@ -357,7 +359,7 @@ def _resolve_host(
     return host
 
 
-def _deep_merge(target: Dict[str, Any], incoming: Mapping[str, Any]) -> None:
+def _deep_merge(target: dict[str, Any], incoming: Mapping[str, Any]) -> None:
     """Merge nested mappings. Lists replace, they do not concatenate.
 
     Replacing is deliberate: a group setting extra_mounts: ["/var"] and a host
@@ -368,7 +370,9 @@ def _deep_merge(target: Dict[str, Any], incoming: Mapping[str, Any]) -> None:
         if isinstance(value, dict) and isinstance(target.get(key), dict):
             _deep_merge(target[key], value)
         else:
-            target[key] = value
+            # Copy: the next layer merges into this value, and it still belongs to
+            # defaults or a group that other hosts share.
+            target[key] = copy.deepcopy(value)
 
 
 def _coerce(key: str, value: Any, origin: str, host: str, source: str) -> Any:
