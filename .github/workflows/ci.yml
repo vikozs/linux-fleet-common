@@ -69,4 +69,5 @@ jobs:
           pip install ./common
           cd consumer
           pip install -e ".[dev]" || pip install -r requirements.txt || true
+          pip install pytest
           pytest -q
